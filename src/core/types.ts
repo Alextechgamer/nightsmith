@@ -1,8 +1,8 @@
 /**
  * Core shared types for nightsmith.
  *
- * Wave 0 scope: enough surface for the provider abstraction and a minimal
- * task runner driven by FakeProvider. Wave 1 expands the state machine.
+ * Wave 1 scope: provider abstraction (Wave 0) plus the loop engine surface —
+ * verifier sessions, diff inspection, task state machine, halt reasons.
  */
 
 export type TaskType =
@@ -18,6 +18,11 @@ export interface TaskSpec {
   dependsOn: string[];
   /** Shell command whose exit code decides verification. */
   verify: string;
+  /**
+   * Declared writable paths for preserve-behavior tasks. The executor's diff
+   * must touch only these (exact file, "dir/" prefix, or simple glob).
+   */
+  paths?: string[];
 }
 
 export type ExitStatus = "success" | "failure" | "error";
@@ -73,14 +78,63 @@ export interface LedgerRow {
   timestamp: string;
 }
 
-export type TaskState = "pending" | "running" | "done" | "failed";
+/**
+ * Task lifecycle states.
+ * - bounced: red-check contract violated pre-run; the task goes back to the
+ *   planner (e.g. a new-behavior verify that passes before the task runs).
+ * - blocked: a dependency did not complete, so the task never started.
+ */
+export type TaskState =
+  | "pending"
+  | "running"
+  | "done"
+  | "failed"
+  | "bounced"
+  | "blocked";
+
+export interface TaskRecord {
+  state: TaskState;
+  attempts: number;
+  reason?: string;
+}
+
+/** Why a run loop ended. */
+export type HaltReason =
+  | "completed"
+  | "breaker"
+  | "stopped"
+  | "iteration-cap"
+  | "incomplete";
 
 export interface RunReport {
   tasks: Array<{
     id: string;
     state: TaskState;
     attempts: number;
+    reason?: string;
   }>;
   ledger: LedgerRow[];
   completed: boolean;
+  halt?: HaltReason;
+}
+
+/** Result of one verification-command session. */
+export interface VerifyResult {
+  ok: boolean;
+  exitCode: number | null;
+  output: string;
+  durationMs: number;
+}
+
+/**
+ * Runs a verify command in a session separate from the executor, so a task
+ * completes because its check passes — never because the executor says so.
+ */
+export interface Verifier {
+  run(command: string, cwd: string): Promise<VerifyResult>;
+}
+
+/** Reports which paths the executor's work actually touched. */
+export interface DiffInspector {
+  changedPaths(repoPath: string): Promise<string[]>;
 }
