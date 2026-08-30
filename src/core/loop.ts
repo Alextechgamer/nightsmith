@@ -1,0 +1,327 @@
+import type {
+  DiffInspector,
+  HaltReason,
+  LedgerRow,
+  ProviderAdapter,
+  RunReport,
+  TaskRecord,
+  TaskSpec,
+  Verifier
+} from "./types.js";
+import { lintPlan } from "./plan.js";
+import type { KillSwitch, ProgressStore } from "./state.js";
+
+export interface LoopOptions {
+  /** Max attempts per task before it is marked failed (3-strikes default). */
+  maxAttemptsPerTask?: number;
+  /** Halt the whole run after this many consecutive failed tasks. */
+  maxConsecutiveFailures?: number;
+  /** Hard ceiling on total executor sessions in one run. */
+  maxIterations?: number;
+  repoPath?: string;
+  progress?: ProgressStore;
+  killSwitch?: KillSwitch;
+  diffInspector?: DiffInspector;
+  runId?: string;
+}
+
+/**
+ * Wave 1 loop engine.
+ *
+ * Per task: red-check → executor session(s) → verifier session (separate),
+ * with per-type semantics (§2.3):
+ * - new-behavior: verify must FAIL pre-run (red) and PASS post-run (green).
+ *   A verify that can't fail bounces the task to the planner.
+ * - preserve-behavior: verify must PASS pre-run AND post-run; the diff must
+ *   touch only declared paths.
+ * - bootstrap-check / gate: no pre-check; verify must PASS post-run.
+ *
+ * Cross-cutting: 3-strikes per task, M-consecutive-failures breaker,
+ * iteration cap, kill-switch checks between tasks and attempts, and
+ * progress.md persistence after every state change (resumable).
+ */
+export class Loop {
+  private readonly maxAttempts: number;
+  private readonly maxConsecutive: number;
+  private readonly maxIterations: number;
+  private readonly repoPath: string;
+  private readonly runId: string;
+
+  constructor(
+    private provider: ProviderAdapter,
+    private verifier: Verifier,
+    private opts: LoopOptions = {}
+  ) {
+    this.maxAttempts = opts.maxAttemptsPerTask ?? 3;
+    this.maxConsecutive = opts.maxConsecutiveFailures ?? 2;
+    this.maxIterations = opts.maxIterations ?? 25;
+    this.repoPath = opts.repoPath ?? process.cwd();
+    this.runId = opts.runId ?? `run-${Date.now()}`;
+  }
+
+  async run(plan: TaskSpec[]): Promise<RunReport> {
+    lintPlan(plan);
+
+    const tasks = new Map<string, TaskRecord>();
+    const log: string[] = [];
+    const ledger: LedgerRow[] = [];
+
+    // Resume: adopt prior completed/bounced states; anything mid-flight reruns.
+    const prior = this.opts.progress?.load();
+    for (const t of plan) {
+      const old = prior?.tasks[t.id];
+      if (old && (old.state === "done" || old.state === "bounced")) {
+        tasks.set(t.id, { ...old });
+      } else {
+        tasks.set(t.id, { state: "pending", attempts: 0 });
+      }
+    }
+    if (prior) log.push(`resumed from progress (run ${prior.runId})`);
+
+    const persist = (): void => {
+      this.opts.progress?.save({
+        version: 1,
+        runId: this.runId,
+        tasks: Object.fromEntries(tasks),
+        log
+      });
+    };
+    persist();
+
+    let iterations = 0;
+    let consecutiveFailures = 0;
+    let halt: HaltReason | undefined;
+
+    for (const task of orderByDependencies(plan)) {
+      const rec = tasks.get(task.id) as TaskRecord;
+      if (rec.state === "done" || rec.state === "bounced") continue;
+
+      if (this.opts.killSwitch?.requested()) {
+        halt = "stopped";
+        log.push(`kill switch: stopping before ${task.id}`);
+        break;
+      }
+      if (iterations >= this.maxIterations) {
+        halt = "iteration-cap";
+        log.push(`iteration cap (${this.maxIterations}) reached before ${task.id}`);
+        break;
+      }
+
+      const unmetDep = task.dependsOn.find(
+        (dep) => tasks.get(dep)?.state !== "done"
+      );
+      if (unmetDep !== undefined) {
+        tasks.set(task.id, {
+          state: "blocked",
+          attempts: 0,
+          reason: `dependency ${unmetDep} not done`
+        });
+        persist();
+        continue;
+      }
+
+      // --- Red check (pre-run), per task type -------------------------------
+      const red = await this.redCheck(task);
+      if (!red.ok) {
+        const reason = red.reason ?? "red check failed";
+        tasks.set(task.id, { state: "bounced", attempts: 0, reason });
+        log.push(`${task.id} bounced: ${reason}`);
+        persist();
+        continue;
+      }
+
+      // --- Execute with retries --------------------------------------------
+      tasks.set(task.id, { state: "running", attempts: 0 });
+      persist();
+      let done = false;
+      let lastReason = "";
+
+      for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
+        if (this.opts.killSwitch?.requested()) {
+          halt = "stopped";
+          log.push(`kill switch: stopping mid-task ${task.id}`);
+          break;
+        }
+        if (iterations >= this.maxIterations) {
+          halt = "iteration-cap";
+          break;
+        }
+        iterations++;
+        tasks.set(task.id, { state: "running", attempts: attempt });
+
+        const result = await this.provider.runTask(task, {
+          repoPath: this.repoPath,
+          attempt
+        });
+        ledger.push({
+          taskId: task.id,
+          attempt,
+          providerId: this.provider.id,
+          usage: result.usage,
+          exitStatus: result.exitStatus,
+          timestamp: new Date().toISOString()
+        });
+
+        if (result.exitStatus === "error") {
+          lastReason = "executor session error";
+          persist();
+          continue;
+        }
+
+        // Executor claiming failure still gets verified? No — skip straight
+        // to retry; the claim of success is what needs independent proof.
+        if (result.exitStatus === "failure") {
+          lastReason = "executor reported failure";
+          persist();
+          continue;
+        }
+
+        // --- Green check: separate verifier session ------------------------
+        const verify = await this.verifier.run(task.verify, this.repoPath);
+        if (!verify.ok) {
+          lastReason = `verify failed (exit ${verify.exitCode})`;
+          log.push(`${task.id} attempt ${attempt}: ${lastReason}`);
+          persist();
+          continue;
+        }
+
+        // --- preserve-behavior: diff must stay inside declared paths -------
+        if (task.type === "preserve-behavior" && this.opts.diffInspector) {
+          const changed = await this.opts.diffInspector.changedPaths(this.repoPath);
+          const outside = changed.filter((p) => !pathAllowed(p, task.paths ?? []));
+          if (outside.length > 0) {
+            lastReason = `diff touched undeclared paths: ${outside.join(", ")}`;
+            log.push(`${task.id} attempt ${attempt}: ${lastReason}`);
+            persist();
+            continue;
+          }
+        }
+
+        done = true;
+        break;
+      }
+
+      if (halt) {
+        // Preserve attempt count recorded during the interrupted task.
+        const attempts = tasks.get(task.id)?.attempts ?? 0;
+        tasks.set(task.id, {
+          state: done ? "done" : "pending",
+          attempts,
+          reason: done ? undefined : "interrupted"
+        } as TaskRecord);
+        persist();
+        break;
+      }
+
+      if (done) {
+        tasks.set(task.id, {
+          state: "done",
+          attempts: tasks.get(task.id)?.attempts ?? 1
+        });
+        log.push(`${task.id} done`);
+        consecutiveFailures = 0;
+      } else {
+        tasks.set(task.id, {
+          state: "failed",
+          attempts: tasks.get(task.id)?.attempts ?? this.maxAttempts,
+          reason: lastReason || "exhausted retries"
+        });
+        log.push(`${task.id} failed: ${lastReason || "exhausted retries"}`);
+        consecutiveFailures++;
+        if (consecutiveFailures >= this.maxConsecutive) {
+          halt = "breaker";
+          log.push(`circuit breaker: ${consecutiveFailures} consecutive task failures`);
+          persist();
+          break;
+        }
+      }
+      persist();
+    }
+
+    const completed = plan.every((t) => tasks.get(t.id)?.state === "done");
+    if (!halt) halt = completed ? "completed" : "incomplete";
+    persist();
+
+    return {
+      tasks: plan.map((t) => {
+        const r = tasks.get(t.id) as TaskRecord;
+        const entry: RunReport["tasks"][number] = {
+          id: t.id,
+          state: r.state,
+          attempts: r.attempts
+        };
+        if (r.reason !== undefined) entry.reason = r.reason;
+        return entry;
+      }),
+      ledger,
+      completed,
+      halt
+    };
+  }
+
+  /** Pre-run red-check semantics per task type (§2.3). */
+  private async redCheck(
+    task: TaskSpec
+  ): Promise<{ ok: boolean; reason?: string }> {
+    if (task.type === "new-behavior") {
+      const pre = await this.verifier.run(task.verify, this.repoPath);
+      if (pre.ok) {
+        return {
+          ok: false,
+          reason: "new-behavior verify passed before the task ran (not red)"
+        };
+      }
+      return { ok: true };
+    }
+    if (task.type === "preserve-behavior") {
+      const pre = await this.verifier.run(task.verify, this.repoPath);
+      if (!pre.ok) {
+        return {
+          ok: false,
+          reason: "preserve-behavior verify failed before the task ran (baseline broken)"
+        };
+      }
+      return { ok: true };
+    }
+    // bootstrap-check and gate have no pre-condition.
+    return { ok: true };
+  }
+}
+
+function pathAllowed(path: string, allowed: string[]): boolean {
+  return allowed.some((pattern) => {
+    if (pattern.endsWith("/")) return path.startsWith(pattern);
+    if (pattern.includes("*")) {
+      const re = new RegExp(
+        "^" +
+          pattern
+            .split("*")
+            .map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+            .join("[^/]*") +
+          "$"
+      );
+      return re.test(path);
+    }
+    return path === pattern;
+  });
+}
+
+/** Topological sort; assumes lintPlan already rejected cycles. */
+export function orderByDependencies(plan: TaskSpec[]): TaskSpec[] {
+  const byId = new Map(plan.map((t) => [t.id, t]));
+  const visited = new Set<string>();
+  const ordered: TaskSpec[] = [];
+
+  const visit = (task: TaskSpec): void => {
+    if (visited.has(task.id)) return;
+    visited.add(task.id);
+    for (const dep of task.dependsOn) {
+      const depTask = byId.get(dep);
+      if (depTask) visit(depTask);
+    }
+    ordered.push(task);
+  };
+
+  for (const task of plan) visit(task);
+  return ordered;
+}
