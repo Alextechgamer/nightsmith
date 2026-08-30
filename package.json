@@ -1,0 +1,44 @@
+{
+  "name": "nightsmith",
+  "version": "0.0.1",
+  "description": "The overnight dev team for solo developers. Plans verifiable tasks, executes them in isolated sessions, opens PRs with honest cost accounting. Never merges.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "nightsmith": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "lint": "eslint src tests",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Alextechgamer/nightsmith.git"
+  },
+  "keywords": [
+    "ai",
+    "agent",
+    "autonomous",
+    "overnight",
+    "cli",
+    "claude",
+    "pull-request"
+  ],
+  "devDependencies": {
+    "@eslint/js": "^9.0.0",
+    "@types/node": "^22.0.0",
+    "eslint": "^10.9.1",
+    "typescript": "^5.6.0",
+    "typescript-eslint": "^8.0.0",
+    "vitest": "^4.1.11"
+  }
+}
