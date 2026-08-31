@@ -44,3 +44,22 @@ export {
   loadApprovedPlan,
   promptApproval
 } from "./core/approval.js";
+export {
+  git,
+  currentBranch,
+  ensureWorkBranch,
+  assertNotProtected,
+  commitAll,
+  pushBranch,
+  branchDiffStat,
+  GitDiffInspector
+} from "./core/gitops.js";
+export {
+  buildPrBody,
+  buildRunReport,
+  costLines,
+  openPullRequest
+} from "./core/pr.js";
+export type { PrEvidence, PrBodyInput, OpenPrOptions } from "./core/pr.js";
+export { runAutonomous, assertRepoOwnership } from "./core/autonomous.js";
+export type { AutonomousRunOptions, AutonomousRunResult } from "./core/autonomous.js";

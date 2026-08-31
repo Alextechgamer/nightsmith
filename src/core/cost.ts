@@ -126,6 +126,14 @@ export class CostMeter {
     return this.rows;
   }
 
+  /** True when at least one spend cap is configured (fail-closed checks). */
+  hasCaps(): boolean {
+    return (
+      this.opts.caps !== undefined &&
+      (this.opts.caps.runUSD !== undefined || this.opts.caps.plannerUSD !== undefined)
+    );
+  }
+
   hasEstimatedRows(): boolean {
     return this.rows.some((r) => r.usage.estimated);
   }
