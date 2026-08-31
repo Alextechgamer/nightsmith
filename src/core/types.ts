@@ -30,7 +30,10 @@ export type ExitStatus = "success" | "failure" | "error";
 export interface UsageEvent {
   inputTokens: number;
   outputTokens: number;
+  /** Cache-read tokens. */
   cacheTokens?: number;
+  /** Cache-write (creation) tokens — priced above input rate; never drop. */
+  cacheWriteTokens?: number;
   /** True when usage could not be parsed and was estimated instead. */
   estimated: boolean;
 }
@@ -40,6 +43,13 @@ export interface TaskRunResult {
   usage: UsageEvent;
   exitStatus: ExitStatus;
   artifacts: string[];
+  /**
+   * The provider's own authoritative cost figure when it reports one (e.g.
+   * claude CLI total_cost_usd). Preferred over nightsmith's list-rate
+   * computation, which cannot see vendor-side details like 1h-ephemeral
+   * cache rates or multi-model sessions.
+   */
+  reportedCostUSD?: number;
 }
 
 export interface RunCtx {
@@ -69,15 +79,6 @@ export interface ProviderAdapter {
   pricing(): PricingTable;
 }
 
-export interface LedgerRow {
-  taskId: string;
-  attempt: number;
-  providerId: string;
-  usage: UsageEvent;
-  exitStatus: ExitStatus;
-  timestamp: string;
-}
-
 /**
  * Task lifecycle states.
  * - bounced: red-check contract violated pre-run; the task goes back to the
@@ -104,7 +105,26 @@ export type HaltReason =
   | "breaker"
   | "stopped"
   | "iteration-cap"
+  | "cost-cap"
   | "incomplete";
+
+/** What kind of session a ledger row belongs to. */
+export type SessionCategory = "task" | "planner";
+
+export interface LedgerRow {
+  taskId: string;
+  attempt: number;
+  providerId: string;
+  usage: UsageEvent;
+  exitStatus: ExitStatus;
+  timestamp: string;
+  /** Session category; defaults to "task". Planner sessions are metered too. */
+  category?: SessionCategory;
+  /** Dollar cost (api) or API-equivalent value (subscription) for this row. */
+  costUSD?: number;
+  /** Reference to the session transcript backing this row (path or id). */
+  transcriptRef?: string;
+}
 
 export interface RunReport {
   tasks: Array<{
