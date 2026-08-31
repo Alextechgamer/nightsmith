@@ -10,6 +10,7 @@ import type {
   TaskSpec,
   UsageEvent
 } from "../core/types.js";
+import { renderPacksForPrompt, type SkillPack } from "../core/skills.js";
 
 /**
  * Shape of the `claude -p --output-format json` result payload (the fields we
@@ -41,6 +42,8 @@ export interface ClaudeCliOptions {
   extraArgs?: string[];
   /** Permission mode passed through to the CLI. */
   permissionMode?: "acceptEdits" | "bypassPermissions" | "default" | "plan";
+  /** Skill packs; executor packs are injected into every task prompt. */
+  skillPacks?: SkillPack[];
 }
 
 /**
@@ -77,7 +80,7 @@ export class ClaudeCliProvider implements ProviderAdapter {
   }
 
   async runTask(spec: TaskSpec, ctx: RunCtx): Promise<TaskRunResult> {
-    const prompt = buildTaskPrompt(spec);
+    const prompt = buildTaskPrompt(spec, this.opts.skillPacks);
     const args = [
       "-p",
       "--output-format",
@@ -167,7 +170,10 @@ export class ClaudeCliProvider implements ProviderAdapter {
   }
 }
 
-export function buildTaskPrompt(spec: TaskSpec): string {
+export function buildTaskPrompt(spec: TaskSpec, packs?: SkillPack[]): string {
+  const packSection = packs?.length ? renderPacksForPrompt(packs, "executor") : "";
+  const gateSection =
+    spec.type === "gate" && packs?.length ? renderPacksForPrompt(packs, "gate") : "";
   return [
     `You are executing one task from a nightsmith plan inside this repository.`,
     ``,
@@ -183,7 +189,11 @@ export function buildTaskPrompt(spec: TaskSpec): string {
       ? `- You may ONLY modify these paths: ${spec.paths.join(", ")}`
       : ``,
     `- Do not commit; nightsmith owns git.`,
-    `- Run the verify command yourself before finishing.`
+    `- Run the verify command yourself before finishing.`,
+    packSection ? `` : ``,
+    packSection,
+    gateSection ? `` : ``,
+    gateSection
   ]
     .filter((l) => l !== ``)
     .join("\n");
