@@ -24,3 +24,23 @@ export {
 } from "./providers/claude-cli.js";
 export type { ClaudeCliOptions } from "./providers/claude-cli.js";
 export { ClaudeApiProvider } from "./providers/claude-api.js";
+export { analyzeRepo, renderAnalysis } from "./core/analyze.js";
+export type { RepoAnalysis } from "./core/analyze.js";
+export {
+  Planner,
+  buildPlannerPrompt,
+  enforceBootstrapRule,
+  BootstrapRuleViolation
+} from "./core/planner.js";
+export type { PlannerBackend, PlannerOptions, PlanResult } from "./core/planner.js";
+export {
+  ClaudeCliPlannerBackend,
+  FakePlannerBackend
+} from "./providers/claude-planner.js";
+export {
+  writeDraftPlan,
+  isApproved,
+  approvePlan,
+  loadApprovedPlan,
+  promptApproval
+} from "./core/approval.js";
