@@ -3,6 +3,7 @@ import type { RepoAnalysis } from "./analyze.js";
 import { renderAnalysis } from "./analyze.js";
 import { parsePlanMarkdown, PlanLintFailure } from "./plan.js";
 import { CostCapExceeded, type CostMeter, type PricingFile, costOf } from "./cost.js";
+import { renderPacksForPrompt, type SkillPack } from "./skills.js";
 
 /**
  * A planning backend: one metered LLM session that turns a prompt into text.
@@ -24,6 +25,8 @@ export interface PlannerOptions {
   costMeter?: CostMeter;
   pricing?: PricingFile;
   model?: string;
+  /** Skill packs; planner packs are injected into the planning prompt. */
+  skillPacks?: SkillPack[];
 }
 
 export interface PlanResult {
@@ -58,7 +61,7 @@ export class Planner {
 
     while (iterations < this.maxIterations) {
       iterations++;
-      const prompt = buildPlannerPrompt(analysis, goal, lastErrors);
+      const prompt = buildPlannerPrompt(analysis, goal, lastErrors, this.opts.skillPacks);
       const result = await this.backend.generate(prompt);
 
       // Meter the session BEFORE using its output — planning is never free.
@@ -169,8 +172,12 @@ export function enforceBootstrapRule(tasks: TaskSpec[], analysis: RepoAnalysis):
 export function buildPlannerPrompt(
   analysis: RepoAnalysis,
   goal: string,
-  previousErrors: string | null
+  previousErrors: string | null,
+  skillPacks?: SkillPack[]
 ): string {
+  const packSection = skillPacks?.length
+    ? renderPacksForPrompt(skillPacks, "planner")
+    : "";
   const lines = [
     "You are the nightsmith planner. Produce a plan.md for the repository",
     "described below: a short prose intro, then ONE fenced ```yaml block",
@@ -200,6 +207,9 @@ export function buildPlannerPrompt(
     "=== repository analysis ===",
     renderAnalysis(analysis)
   ];
+  if (packSection) {
+    lines.splice(lines.indexOf(`User goal: ${goal}`), 0, packSection, "");
+  }
   if (previousErrors) {
     lines.push(
       "",

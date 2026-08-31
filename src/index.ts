@@ -63,3 +63,12 @@ export {
 export type { PrEvidence, PrBodyInput, OpenPrOptions } from "./core/pr.js";
 export { runAutonomous, assertRepoOwnership } from "./core/autonomous.js";
 export type { AutonomousRunOptions, AutonomousRunResult } from "./core/autonomous.js";
+export {
+  loadSkillPack,
+  loadSkillPacks,
+  selectPacks,
+  skimWarning,
+  renderPacksForPrompt,
+  SkillLoadError
+} from "./core/skills.js";
+export type { SkillPack, SkillRole } from "./core/skills.js";
