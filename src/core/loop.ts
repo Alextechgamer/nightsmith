@@ -29,6 +29,11 @@ export interface LoopOptions {
   pricing?: PricingFile;
   /** Model id used for pricing lookups. */
   model?: string;
+  /**
+   * Called after each task completes and verifies (e.g. commit-per-task).
+   * A throwing hook fails the task attempt — hooks are part of the contract.
+   */
+  afterTaskDone?: (task: TaskSpec) => Promise<void>;
 }
 
 /**
@@ -226,6 +231,16 @@ export class Loop {
 
         done = true;
         break;
+      }
+
+      if (done && this.opts.afterTaskDone) {
+        try {
+          await this.opts.afterTaskDone(task);
+        } catch (err) {
+          done = false;
+          lastReason = `afterTaskDone hook failed: ${(err as Error).message}`;
+          log.push(`${task.id}: ${lastReason}`);
+        }
       }
 
       if (halt) {
