@@ -10,6 +10,7 @@ import type {
 } from "./types.js";
 import { lintPlan } from "./plan.js";
 import type { KillSwitch, ProgressStore } from "./state.js";
+import { CostCapExceeded, costOf, type CostMeter, type PricingFile } from "./cost.js";
 
 export interface LoopOptions {
   /** Max attempts per task before it is marked failed (3-strikes default). */
@@ -23,6 +24,11 @@ export interface LoopOptions {
   killSwitch?: KillSwitch;
   diffInspector?: DiffInspector;
   runId?: string;
+  /** Cost meter; when set with pricing, every row is priced and cap-checked. */
+  costMeter?: CostMeter;
+  pricing?: PricingFile;
+  /** Model id used for pricing lookups. */
+  model?: string;
 }
 
 /**
@@ -153,14 +159,35 @@ export class Loop {
           repoPath: this.repoPath,
           attempt
         });
-        ledger.push({
+        const row: LedgerRow = {
           taskId: task.id,
           attempt,
           providerId: this.provider.id,
           usage: result.usage,
           exitStatus: result.exitStatus,
-          timestamp: new Date().toISOString()
-        });
+          timestamp: new Date().toISOString(),
+          transcriptRef: result.transcriptRef
+        };
+        if (this.opts.pricing) {
+          // Provider-reported cost is authoritative; list-rate computation is
+          // the fallback (and is what "API-equivalent" reporting uses).
+          row.costUSD =
+            result.reportedCostUSD ??
+            costOf(result.usage, this.opts.model ?? "default", this.opts.pricing);
+        }
+        ledger.push(row);
+        if (this.opts.costMeter) {
+          try {
+            this.opts.costMeter.record(row);
+          } catch (err) {
+            if (err instanceof CostCapExceeded) {
+              halt = "cost-cap";
+              log.push(`cost cap: ${err.message}`);
+              break;
+            }
+            throw err;
+          }
+        }
 
         if (result.exitStatus === "error") {
           lastReason = "executor session error";
