@@ -72,3 +72,5 @@ export {
   SkillLoadError
 } from "./core/skills.js";
 export type { SkillPack, SkillRole } from "./core/skills.js";
+export { WebhookNotifier } from "./core/notify.js";
+export type { NotifyEvent, NotifyResult, WebhookNotifierOptions } from "./core/notify.js";
