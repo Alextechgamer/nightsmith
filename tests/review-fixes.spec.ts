@@ -10,6 +10,7 @@ import {
   FakeVerifier,
   Loop,
   Planner,
+  ProgressStore,
   loadPricing,
   runAutonomous
 } from "../src/index.js";
@@ -358,5 +359,85 @@ describe("R038: budgets bound executor spend before any session starts", () => {
     expect(report.completed).toBe(true);
     expect(fake.transcripts).toHaveLength(1);
     expect(report.ledger[0]?.category).toBe("task");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R178: resuming a changed plan reruns changed tasks and their dependents
+// ---------------------------------------------------------------------------
+
+describe("R178: progress records are tied to the task definition", () => {
+  const passing = (ids: string[]): FakeProvider =>
+    new FakeProvider({
+      tasks: Object.fromEntries(
+        ids.map((id) => [id, { failuresBeforeSuccess: 0, transcript: `${id} ok` }])
+      )
+    });
+
+  it("a changed verifier reruns that task and its dependents; unchanged work is kept", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ns-fp-"));
+    const progress = new ProgressStore(join(dir, "progress.md"));
+    const v1 = [
+      mk({ id: "T1" }),
+      mk({ id: "T2", dependsOn: ["T1"] }),
+      mk({ id: "T3" })
+    ];
+    const r1 = await new Loop(passing(["T1", "T2", "T3"]), new FakeVerifier(), {
+      progress
+    }).run(v1);
+    expect(r1.completed).toBe(true);
+    expect(progress.load()?.tasks.T1?.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+
+    // Same IDs, but T1's check changed.
+    const v2 = [
+      mk({ id: "T1", verify: "check-T1 --stricter" }),
+      mk({ id: "T2", dependsOn: ["T1"] }),
+      mk({ id: "T3" })
+    ];
+    const provider = passing(["T1", "T2", "T3"]);
+    const verifier = new FakeVerifier();
+    const r2 = await new Loop(provider, verifier, { progress }).run(v2);
+
+    expect(r2.completed).toBe(true);
+    expect(provider.transcripts.map((t) => t.taskId)).toEqual(["T1", "T2"]); // T3 kept
+    expect(verifier.calls.map((c) => c.command)).toContain("check-T1 --stricter");
+    expect(verifier.calls.map((c) => c.command)).not.toContain("check-T3");
+  });
+
+  it("a corrected bounced task runs on resume", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ns-fp-bounce-"));
+    const progress = new ProgressStore(join(dir, "progress.md"));
+    // Run 1: the new-behavior check already passes before the work -> bounced.
+    const v1 = new FakeVerifier();
+    v1.script("weak-check", [true]);
+    const r1 = await new Loop(passing(["T1"]), v1, { progress }).run([
+      mk({ id: "T1", type: "new-behavior", verify: "weak-check" })
+    ]);
+    expect(r1.tasks[0]?.state).toBe("bounced");
+
+    // Run 2: planner corrected the check (red before, green after).
+    const v2 = new FakeVerifier();
+    v2.script("real-check", [false, true]);
+    const provider = passing(["T1"]);
+    const r2 = await new Loop(provider, v2, { progress }).run([
+      mk({ id: "T1", type: "new-behavior", verify: "real-check" })
+    ]);
+    expect(r2.tasks[0]?.state).toBe("done");
+    expect(provider.transcripts).toHaveLength(1);
+  });
+
+  it("progress written without fingerprints is not trusted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ns-fp-legacy-"));
+    const progress = new ProgressStore(join(dir, "progress.md"));
+    progress.save({
+      version: 1,
+      runId: "legacy",
+      tasks: { T1: { state: "done", attempts: 1 } },
+      log: []
+    });
+    const provider = passing(["T1"]);
+    const r = await new Loop(provider, new FakeVerifier(), { progress }).run([mk({ id: "T1" })]);
+    expect(r.completed).toBe(true);
+    expect(provider.transcripts).toHaveLength(1);
   });
 });

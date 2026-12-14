@@ -33,6 +33,7 @@ export class ProgressStore {
       for (const rec of Object.values(data.tasks)) {
         if (!valid.includes(rec.state)) return null;
         if (typeof rec.attempts !== "number" || rec.attempts < 0) return null;
+        if (rec.fingerprint !== undefined && typeof rec.fingerprint !== "string") return null;
       }
       return data;
     } catch {

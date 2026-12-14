@@ -97,6 +97,12 @@ export interface TaskRecord {
   state: TaskState;
   attempts: number;
   reason?: string;
+  /**
+   * Hash of the task definition (outcome, type, verify, paths) and of its
+   * dependencies' fingerprints when the record was written. A resumed run
+   * keeps a done/bounced record only if the fingerprint still matches.
+   */
+  fingerprint?: string;
 }
 
 /** Why a run loop ended. */

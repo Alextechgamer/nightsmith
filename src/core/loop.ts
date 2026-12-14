@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   DiffInspector,
   HaltReason,
@@ -85,23 +86,36 @@ export class Loop {
     const log: string[] = [];
     const ledger: LedgerRow[] = [];
 
-    // Resume: adopt prior completed/bounced states; anything mid-flight reruns.
+    // Resume: adopt prior completed/bounced states only for tasks whose
+    // definition (and whose dependencies' definitions) are unchanged; a
+    // changed or unfingerprinted record reruns, as does anything mid-flight.
+    const fingerprints = fingerprintPlan(plan);
     const prior = this.opts.progress?.load();
+    if (prior) log.push(`resumed from progress (run ${prior.runId})`);
     for (const t of plan) {
       const old = prior?.tasks[t.id];
       if (old && (old.state === "done" || old.state === "bounced")) {
-        tasks.set(t.id, { ...old });
-      } else {
-        tasks.set(t.id, { state: "pending", attempts: 0 });
+        if (old.fingerprint === fingerprints.get(t.id)) {
+          tasks.set(t.id, { ...old });
+          continue;
+        }
+        log.push(
+          `${t.id}: definition or a dependency changed since it was ${old.state}; re-running`
+        );
       }
+      tasks.set(t.id, { state: "pending", attempts: 0 });
     }
-    if (prior) log.push(`resumed from progress (run ${prior.runId})`);
 
     const persist = (): void => {
       this.opts.progress?.save({
         version: 1,
         runId: this.runId,
-        tasks: Object.fromEntries(tasks),
+        tasks: Object.fromEntries(
+          [...tasks].map(([id, rec]) => [
+            id,
+            { ...rec, fingerprint: fingerprints.get(id) as string }
+          ])
+        ),
         log
       });
     };
@@ -377,6 +391,39 @@ function pathAllowed(path: string, allowed: string[]): boolean {
     }
     return path === pattern;
   });
+}
+
+/**
+ * Stable fingerprint per task: a hash of everything that defines its work
+ * and its check (outcome, type, verify, declared paths) plus the fingerprints
+ * of its dependencies, so a change to a task also invalidates every task
+ * downstream of it. Assumes lintPlan already rejected cycles.
+ */
+export function fingerprintPlan(plan: TaskSpec[]): Map<string, string> {
+  const byId = new Map(plan.map((t) => [t.id, t]));
+  const memo = new Map<string, string>();
+
+  const fp = (id: string): string => {
+    const cached = memo.get(id);
+    if (cached !== undefined) return cached;
+    const task = byId.get(id);
+    const definition = task
+      ? {
+          id: task.id,
+          outcome: task.outcome,
+          type: task.type,
+          verify: task.verify,
+          paths: [...(task.paths ?? [])].sort(),
+          dependsOn: [...task.dependsOn].sort().map((dep) => [dep, fp(dep)])
+        }
+      : { id, missing: true };
+    const digest = createHash("sha256").update(JSON.stringify(definition)).digest("hex");
+    memo.set(id, digest);
+    return digest;
+  };
+
+  for (const task of plan) fp(task.id);
+  return memo;
 }
 
 /** Topological sort; assumes lintPlan already rejected cycles. */

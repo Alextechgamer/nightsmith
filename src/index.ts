@@ -1,5 +1,5 @@
 export * from "./core/types.js";
-export { Loop, orderByDependencies } from "./core/loop.js";
+export { Loop, orderByDependencies, fingerprintPlan } from "./core/loop.js";
 export type { LoopOptions } from "./core/loop.js";
 export { parsePlanMarkdown, lintPlan, PlanLintFailure } from "./core/plan.js";
 export type { PlanLintError } from "./core/plan.js";
