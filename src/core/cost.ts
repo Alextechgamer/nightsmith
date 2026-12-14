@@ -47,10 +47,18 @@ export function costOf(
 }
 
 export interface CostCaps {
-  /** Halt the run when total (task + planner) cost reaches this. */
+  /**
+   * Halt the run when total (task + planner) cost reaches this. Autonomous
+   * runs require it: it is the only cap that bounds executor sessions.
+   */
   runUSD?: number;
-  /** Separate, smaller cap for planner sessions only. */
+  /** Separate, smaller cap for planner sessions only; never bounds executors. */
   plannerUSD?: number;
+}
+
+/** A cap is usable only as a finite, positive dollar amount. */
+function validCap(value: number | undefined): boolean {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
 
 export class CostCapExceeded extends Error {
@@ -80,6 +88,14 @@ export class CostMeter {
       caps?: CostCaps;
     } = {}
   ) {
+    // Fail closed on caps that could never trigger (NaN, Infinity, <= 0).
+    for (const [name, value] of Object.entries(this.opts.caps ?? {})) {
+      if (value !== undefined && !validCap(value as number)) {
+        throw new Error(
+          `invalid cost cap ${name}=${String(value)}: caps must be finite positive dollar amounts`
+        );
+      }
+    }
     // Recover prior rows so resumed runs keep counting from where they were.
     if (this.opts.ledgerPath && existsSync(this.opts.ledgerPath)) {
       const lines = readFileSync(this.opts.ledgerPath, "utf8")
@@ -102,7 +118,16 @@ export class CostMeter {
       mkdirSync(dirname(this.opts.ledgerPath), { recursive: true });
       appendFileSync(this.opts.ledgerPath, JSON.stringify(row) + "\n");
     }
-    this.enforce();
+    this.enforce(row.category ?? "task");
+  }
+
+  /**
+   * Pre-session check: throws CostCapExceeded when the spend already on the
+   * ledger (including rows recovered from a prior run) leaves nothing for
+   * another session of this category. Call it BEFORE launching a session.
+   */
+  assertCanSpend(category: SessionCategory = "task"): void {
+    this.enforce(category);
   }
 
   totalUSD(category?: SessionCategory): number {
@@ -126,7 +151,15 @@ export class CostMeter {
     return this.rows;
   }
 
-  /** True when at least one spend cap is configured (fail-closed checks). */
+  /**
+   * True when a run cap is configured — the one cap that bounds executor
+   * sessions. A planner-only budget does not count (autonomous preflight).
+   */
+  hasRunCap(): boolean {
+    return validCap(this.opts.caps?.runUSD);
+  }
+
+  /** True when at least one spend cap is configured (see hasRunCap for autonomous runs). */
   hasCaps(): boolean {
     return (
       this.opts.caps !== undefined &&
@@ -138,10 +171,15 @@ export class CostMeter {
     return this.rows.some((r) => r.usage.estimated);
   }
 
-  private enforce(): void {
+  /**
+   * Enforce caps for a session of `category`: the run cap always applies; the
+   * planner cap applies only to planner sessions, so planner spend reaching
+   * its own allowance never halts execution.
+   */
+  private enforce(category: SessionCategory): void {
     const caps = this.opts.caps;
     if (!caps) return;
-    if (caps.plannerUSD !== undefined) {
+    if (category === "planner" && caps.plannerUSD !== undefined) {
       const planner = this.totalUSD("planner");
       if (planner >= caps.plannerUSD) {
         throw new CostCapExceeded("planner", planner, caps.plannerUSD);

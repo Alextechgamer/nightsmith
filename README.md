@@ -61,8 +61,12 @@ Every task carries a type with enforced red-check semantics:
 - Dedicated `nightsmith/<run-id>` branch in your repo — never main
 - PR-only output; the merge capability is **absent from the codebase** and
   a grep-able test keeps it that way
-- Fail-closed caps: no spend cap configured ⇒ autonomous mode refuses to
-  start; the planner has its own smaller cap
+- Fail-closed caps: no finite positive run cap (`runUSD`) ⇒ autonomous mode
+  refuses to start (a planner-only cap is not enough); remaining spend is
+  checked before every session; the planner has its own smaller cap
+- Clean-tree preflight: autonomous mode refuses a dirty working tree; an
+  attempt that doesn't verify is rolled back, and only commits backed by
+  passing verification are pushed
 - 3-strikes per task + consecutive-failure circuit breakers + iteration cap
 - Kill switch (`stop` sentinel) checked between tasks and attempts
 - Ownership preflight: autonomous mode refuses repos you can't write to

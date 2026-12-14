@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   DiffInspector,
   HaltReason,
@@ -34,6 +35,14 @@ export interface LoopOptions {
    * A throwing hook fails the task attempt — hooks are part of the contract.
    */
   afterTaskDone?: (task: TaskSpec) => Promise<void>;
+  /**
+   * Discards the uncommitted work of an attempt that did not land — before a
+   * retry, and when a task ends failed or interrupted (including a throwing
+   * afterTaskDone). Keeps every attempt isolated, so a later task can never
+   * inherit, and commit, changes that never verified. A throwing hook aborts
+   * the run: continuing on a tree that could not be rolled back is unsafe.
+   */
+  discardAttempt?: (task: TaskSpec) => Promise<void>;
 }
 
 /**
@@ -77,23 +86,36 @@ export class Loop {
     const log: string[] = [];
     const ledger: LedgerRow[] = [];
 
-    // Resume: adopt prior completed/bounced states; anything mid-flight reruns.
+    // Resume: adopt prior completed/bounced states only for tasks whose
+    // definition (and whose dependencies' definitions) are unchanged; a
+    // changed or unfingerprinted record reruns, as does anything mid-flight.
+    const fingerprints = fingerprintPlan(plan);
     const prior = this.opts.progress?.load();
+    if (prior) log.push(`resumed from progress (run ${prior.runId})`);
     for (const t of plan) {
       const old = prior?.tasks[t.id];
       if (old && (old.state === "done" || old.state === "bounced")) {
-        tasks.set(t.id, { ...old });
-      } else {
-        tasks.set(t.id, { state: "pending", attempts: 0 });
+        if (old.fingerprint === fingerprints.get(t.id)) {
+          tasks.set(t.id, { ...old });
+          continue;
+        }
+        log.push(
+          `${t.id}: definition or a dependency changed since it was ${old.state}; re-running`
+        );
       }
+      tasks.set(t.id, { state: "pending", attempts: 0 });
     }
-    if (prior) log.push(`resumed from progress (run ${prior.runId})`);
 
     const persist = (): void => {
       this.opts.progress?.save({
         version: 1,
         runId: this.runId,
-        tasks: Object.fromEntries(tasks),
+        tasks: Object.fromEntries(
+          [...tasks].map(([id, rec]) => [
+            id,
+            { ...rec, fingerprint: fingerprints.get(id) as string }
+          ])
+        ),
         log
       });
     };
@@ -148,6 +170,10 @@ export class Loop {
       let lastReason = "";
 
       for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
+        // Each retry starts from the pre-task state, not the failed attempt's.
+        if (attempt > 1 && this.opts.discardAttempt) {
+          await this.opts.discardAttempt(task);
+        }
         if (this.opts.killSwitch?.requested()) {
           halt = "stopped";
           log.push(`kill switch: stopping mid-task ${task.id}`);
@@ -156,6 +182,20 @@ export class Loop {
         if (iterations >= this.maxIterations) {
           halt = "iteration-cap";
           break;
+        }
+        // Check remaining spend BEFORE launching a session: recording-time
+        // enforcement alone lets an exhausted ledger buy one more session.
+        if (this.opts.costMeter) {
+          try {
+            this.opts.costMeter.assertCanSpend("task");
+          } catch (err) {
+            if (err instanceof CostCapExceeded) {
+              halt = "cost-cap";
+              log.push(`cost cap: ${err.message} (before ${task.id} attempt ${attempt})`);
+              break;
+            }
+            throw err;
+          }
         }
         iterations++;
         tasks.set(task.id, { state: "running", attempts: attempt });
@@ -168,6 +208,7 @@ export class Loop {
           taskId: task.id,
           attempt,
           providerId: this.provider.id,
+          category: "task",
           usage: result.usage,
           exitStatus: result.exitStatus,
           timestamp: new Date().toISOString(),
@@ -241,6 +282,10 @@ export class Loop {
           lastReason = `afterTaskDone hook failed: ${(err as Error).message}`;
           log.push(`${task.id}: ${lastReason}`);
         }
+      }
+
+      if (!done && this.opts.discardAttempt) {
+        await this.opts.discardAttempt(task);
       }
 
       if (halt) {
@@ -346,6 +391,39 @@ function pathAllowed(path: string, allowed: string[]): boolean {
     }
     return path === pattern;
   });
+}
+
+/**
+ * Stable fingerprint per task: a hash of everything that defines its work
+ * and its check (outcome, type, verify, declared paths) plus the fingerprints
+ * of its dependencies, so a change to a task also invalidates every task
+ * downstream of it. Assumes lintPlan already rejected cycles.
+ */
+export function fingerprintPlan(plan: TaskSpec[]): Map<string, string> {
+  const byId = new Map(plan.map((t) => [t.id, t]));
+  const memo = new Map<string, string>();
+
+  const fp = (id: string): string => {
+    const cached = memo.get(id);
+    if (cached !== undefined) return cached;
+    const task = byId.get(id);
+    const definition = task
+      ? {
+          id: task.id,
+          outcome: task.outcome,
+          type: task.type,
+          verify: task.verify,
+          paths: [...(task.paths ?? [])].sort(),
+          dependsOn: [...task.dependsOn].sort().map((dep) => [dep, fp(dep)])
+        }
+      : { id, missing: true };
+    const digest = createHash("sha256").update(JSON.stringify(definition)).digest("hex");
+    memo.set(id, digest);
+    return digest;
+  };
+
+  for (const task of plan) fp(task.id);
+  return memo;
 }
 
 /** Topological sort; assumes lintPlan already rejected cycles. */

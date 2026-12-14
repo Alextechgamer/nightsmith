@@ -54,7 +54,9 @@ can read anything the repo can.
 
 ### T4: Runaway spend / quota burn
 **Mitigations:** fail-closed caps — autonomous mode refuses to start without
-a spend cap; the planner has its own smaller cap; iteration caps and
+a finite positive run cap (a planner-only cap does not bound executors) or
+with that cap already spent, and remaining spend is checked before every
+session; the planner has its own smaller cap; iteration caps and
 circuit breakers bound retries; every session (including planning) is
 metered to a crash-safe JSONL ledger; halt always produces a full report.
 
