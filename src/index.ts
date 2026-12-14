@@ -50,6 +50,10 @@ export {
   ensureWorkBranch,
   assertNotProtected,
   commitAll,
+  headCommit,
+  assertCleanTree,
+  discardChanges,
+  commitsBetween,
   pushBranch,
   branchDiffStat,
   GitDiffInspector

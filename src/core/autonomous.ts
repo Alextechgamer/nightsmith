@@ -10,14 +10,23 @@ import type {
 import { Loop, type LoopOptions } from "./loop.js";
 import {
   GitDiffInspector,
+  assertCleanTree,
   assertNotProtected,
   branchDiffStat,
   commitAll,
+  commitsBetween,
   currentBranch,
+  discardChanges,
   ensureWorkBranch,
+  headCommit,
   pushBranch
 } from "./gitops.js";
-import { buildPrBody, openPullRequest, type PrEvidence } from "./pr.js";
+import {
+  buildPrBody,
+  openPullRequest,
+  type OpenPrOptions,
+  type PrEvidence
+} from "./pr.js";
 import type { CostMeter, PricingFile } from "./cost.js";
 
 const execFileP = promisify(execFile);
@@ -41,6 +50,8 @@ export interface AutonomousRunOptions {
   prTitle?: string;
   /** Skip the gh-ownership preflight (tests only). */
   skipOwnershipCheck?: boolean;
+  /** PR opener; default is gh via openPullRequest (tests inject a stub). */
+  openPr?: (opts: OpenPrOptions) => Promise<string>;
 }
 
 export interface AutonomousRunResult {
@@ -53,7 +64,10 @@ export interface AutonomousRunResult {
  * Autonomous mode (§2.5): all safety defaults ON.
  * - Fail-closed: refuses to start without a configured spend cap.
  * - Refuses repos the user doesn't own (gh viewerPermission preflight).
+ * - Refuses a dirty working tree: only task output may reach the PR.
  * - Dedicated run branch, never main; commit per task.
+ * - Every attempt that does not verify is rolled back before anything else
+ *   runs, and only commits backed by passing verify evidence are published.
  * - Output is a PR via gh. There is no merge codepath in nightsmith.
  */
 export async function runAutonomous(
@@ -72,6 +86,10 @@ export async function runAutonomous(
     await assertRepoOwnership(opts.repoPath);
   }
 
+  // --- clean-tree preflight ----------------------------------------------
+  // Pre-existing edits would otherwise be committed with the first task.
+  await assertCleanTree(opts.repoPath);
+
   const base = opts.baseBranch ?? (await currentBranch(opts.repoPath));
   const branch = `nightsmith/${opts.runId}`;
   await ensureWorkBranch(opts.repoPath, branch);
@@ -79,6 +97,10 @@ export async function runAutonomous(
 
   const evidence: PrEvidence[] = [];
   const attemptsByTask = new Map<string, number>();
+  // The last commit whose work verified; every rollback returns here.
+  let landedHead = await headCommit(opts.repoPath);
+  // Commits this run made AND verified — the only ones allowed to publish.
+  const verifiedCommits = new Set<string>();
 
   const loop = new Loop(opts.provider, opts.verifier, {
     ...opts.loop,
@@ -89,17 +111,27 @@ export async function runAutonomous(
     ...(opts.model !== undefined ? { model: opts.model } : {}),
     diffInspector: new GitDiffInspector(),
     afterTaskDone: async (task) => {
-      // Commit per task; then record verify evidence for the PR body.
-      await commitAll(opts.repoPath, `${task.id}: ${task.outcome}\n\n[nightsmith ${opts.runId}]`);
+      // Commit per task; then record verify evidence for the PR body. A
+      // failed post-commit verify throws, and discardAttempt then resets the
+      // branch to landedHead — the unverified commit never survives.
+      const committed = await commitAll(
+        opts.repoPath,
+        `${task.id}: ${task.outcome}\n\n[nightsmith ${opts.runId}]`
+      );
       const verify: VerifyResult = await opts.verifier.run(task.verify, opts.repoPath);
       if (!verify.ok) {
         throw new Error(`post-commit verify regressed for ${task.id}`);
       }
+      landedHead = await headCommit(opts.repoPath);
+      if (committed) verifiedCommits.add(landedHead);
       evidence.push({
         task,
         verify,
         attempts: attemptsByTask.get(task.id) ?? 1
       });
+    },
+    discardAttempt: async () => {
+      await discardChanges(opts.repoPath, landedHead);
     }
   });
 
@@ -111,6 +143,15 @@ export async function runAutonomous(
   // --- open the PR (only when at least one task landed) --------------------
   let prUrl: string | undefined;
   if (evidence.length > 0) {
+    // Publish nothing that lacks evidence: every outgoing commit must be one
+    // this run committed and then verified.
+    const outgoing = await commitsBetween(opts.repoPath, base, branch);
+    const unverified = outgoing.filter((sha) => !verifiedCommits.has(sha));
+    if (unverified.length > 0) {
+      throw new Error(
+        `refusing to publish ${branch}: ${unverified.length} outgoing commit(s) have no verification evidence from this run: ${unverified.map((s) => s.slice(0, 10)).join(", ")}`
+      );
+    }
     await pushBranch(opts.repoPath, branch);
     const diffStat = await branchDiffStat(opts.repoPath, base, branch);
     const body = buildPrBody({
@@ -120,7 +161,7 @@ export async function runAutonomous(
       pricingKind: opts.provider.pricing().kind,
       diffStat
     });
-    prUrl = await openPullRequest({
+    prUrl = await (opts.openPr ?? openPullRequest)({
       repoPath: opts.repoPath,
       branch,
       base,

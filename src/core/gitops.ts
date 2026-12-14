@@ -49,16 +49,63 @@ export async function assertNotProtected(repoPath: string): Promise<void> {
   }
 }
 
+/**
+ * Pathspec that leaves nightsmith's own in-repo state (transcripts, progress)
+ * out of every staging, cleanliness and rollback decision: it is never part
+ * of a task's change, and a rollback must never delete it.
+ */
+const STATE_EXCLUDE = ":(exclude).nightsmith*";
+
 /** Stage everything and commit; returns false when there was nothing to commit. */
 export async function commitAll(
   repoPath: string,
   message: string
 ): Promise<boolean> {
-  await git(repoPath, ["add", "-A"]);
-  const { stdout } = await git(repoPath, ["status", "--porcelain"]);
+  await git(repoPath, ["add", "-A", "--", ".", STATE_EXCLUDE]);
+  const { stdout } = await git(repoPath, ["diff", "--cached", "--name-only"]);
   if (stdout.trim() === "") return false;
   await git(repoPath, ["commit", "-m", message]);
   return true;
+}
+
+/** The commit HEAD points at. */
+export async function headCommit(repoPath: string): Promise<string> {
+  const { stdout } = await git(repoPath, ["rev-parse", "HEAD"]);
+  return stdout.trim();
+}
+
+/**
+ * Refuse to start on a working tree with uncommitted or untracked
+ * (non-ignored) changes: a run commits whatever its tasks leave behind, so a
+ * pre-existing edit would otherwise ride along into the PR unverified.
+ */
+export async function assertCleanTree(repoPath: string): Promise<void> {
+  const { stdout } = await git(repoPath, ["status", "--porcelain", "--", ".", STATE_EXCLUDE]);
+  if (stdout.trim() !== "") {
+    throw new Error(
+      `refusing to run on a dirty working tree — commit or stash these first:\n${stdout.trimEnd()}`
+    );
+  }
+}
+
+/**
+ * Roll the working tree back to `ref`: drops commits after it, staged and
+ * unstaged edits, and untracked (non-ignored) files. Used to discard a task
+ * attempt that did not verify, so no later commit can pick its changes up.
+ */
+export async function discardChanges(repoPath: string, ref: string): Promise<void> {
+  await git(repoPath, ["reset", "-q", "--hard", ref]);
+  await git(repoPath, ["clean", "-fdq", "-e", ".nightsmith*"]);
+}
+
+/** Commits on `branch` that are not on `base`, oldest first. */
+export async function commitsBetween(
+  repoPath: string,
+  base: string,
+  branch: string
+): Promise<string[]> {
+  const { stdout } = await git(repoPath, ["rev-list", "--reverse", `${base}..${branch}`]);
+  return stdout.split("\n").map((l) => l.trim()).filter((l) => l !== "");
 }
 
 export async function pushBranch(
@@ -71,7 +118,7 @@ export async function pushBranch(
 /** Paths changed but not yet committed (working tree vs HEAD). */
 export class GitDiffInspector implements DiffInspector {
   async changedPaths(repoPath: string): Promise<string[]> {
-    const { stdout } = await git(repoPath, ["status", "--porcelain"]);
+    const { stdout } = await git(repoPath, ["status", "--porcelain", "--", ".", STATE_EXCLUDE]);
     return stdout
       .split("\n")
       .filter((l) => l.trim() !== "")

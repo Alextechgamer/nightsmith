@@ -17,7 +17,7 @@ import {
   loadPricing,
   runAutonomous
 } from "../src/index.js";
-import type { LedgerRow, TaskSpec, VerifyResult } from "../src/index.js";
+import type { LedgerRow, ProviderAdapter, TaskSpec, VerifyResult } from "../src/index.js";
 
 const mk = (over: Partial<TaskSpec> & { id: string }): TaskSpec => ({
   outcome: `outcome for ${over.id}`,
@@ -211,12 +211,22 @@ describe("autonomous mode safety (§2.5)", () => {
 
   it("runs on a dedicated branch and commits per task (no PR without remote)", async () => {
     const repo = gitRepo();
-    const provider = new FakeProvider({
+    // Provider "does work": write the change during the task session (a
+    // pre-existing edit would now be refused as a dirty tree — R011).
+    const fake = new FakeProvider({
       tasks: { T1: { failuresBeforeSuccess: 0, transcript: "ok" } }
     });
-    // Provider "does work": FakeProvider doesn't touch the repo, so simulate
-    // by pre-creating a change the hook will commit.
-    writeFileSync(join(repo, "work.txt"), "done by executor\n");
+    const provider: ProviderAdapter = {
+      id: fake.id,
+      displayName: fake.displayName,
+      authMode: fake.authMode,
+      preflight: () => fake.preflight(),
+      pricing: () => fake.pricing(),
+      runTask: (spec, ctx) => {
+        writeFileSync(join(ctx.repoPath, "work.txt"), "done by executor\n");
+        return fake.runTask(spec, ctx);
+      }
+    };
 
     // No origin remote: expect push to fail AFTER the loop — so use a plan
     // whose single task succeeds, and catch the push error.

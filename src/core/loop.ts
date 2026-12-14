@@ -34,6 +34,14 @@ export interface LoopOptions {
    * A throwing hook fails the task attempt — hooks are part of the contract.
    */
   afterTaskDone?: (task: TaskSpec) => Promise<void>;
+  /**
+   * Discards the uncommitted work of an attempt that did not land — before a
+   * retry, and when a task ends failed or interrupted (including a throwing
+   * afterTaskDone). Keeps every attempt isolated, so a later task can never
+   * inherit, and commit, changes that never verified. A throwing hook aborts
+   * the run: continuing on a tree that could not be rolled back is unsafe.
+   */
+  discardAttempt?: (task: TaskSpec) => Promise<void>;
 }
 
 /**
@@ -148,6 +156,10 @@ export class Loop {
       let lastReason = "";
 
       for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
+        // Each retry starts from the pre-task state, not the failed attempt's.
+        if (attempt > 1 && this.opts.discardAttempt) {
+          await this.opts.discardAttempt(task);
+        }
         if (this.opts.killSwitch?.requested()) {
           halt = "stopped";
           log.push(`kill switch: stopping mid-task ${task.id}`);
@@ -241,6 +253,10 @@ export class Loop {
           lastReason = `afterTaskDone hook failed: ${(err as Error).message}`;
           log.push(`${task.id}: ${lastReason}`);
         }
+      }
+
+      if (!done && this.opts.discardAttempt) {
+        await this.opts.discardAttempt(task);
       }
 
       if (halt) {
