@@ -27,7 +27,7 @@ import {
   type OpenPrOptions,
   type PrEvidence
 } from "./pr.js";
-import type { CostMeter, PricingFile } from "./cost.js";
+import { CostCapExceeded, type CostMeter, type PricingFile } from "./cost.js";
 
 const execFileP = promisify(execFile);
 
@@ -62,7 +62,8 @@ export interface AutonomousRunResult {
 
 /**
  * Autonomous mode (§2.5): all safety defaults ON.
- * - Fail-closed: refuses to start without a configured spend cap.
+ * - Fail-closed: refuses to start without a finite positive run cap, or
+ *   with that cap already spent.
  * - Refuses repos the user doesn't own (gh viewerPermission preflight).
  * - Refuses a dirty working tree: only task output may reach the PR.
  * - Dedicated run branch, never main; commit per task.
@@ -75,10 +76,20 @@ export async function runAutonomous(
   plan: TaskSpec[]
 ): Promise<AutonomousRunResult> {
   // --- fail-closed cap check ----------------------------------------------
-  if (!opts.meter.hasCaps()) {
+  // A planner-only budget sets no limit on executor sessions, so only a run
+  // cap counts; and a ledger already at the cap must not launch anything.
+  if (!opts.meter.hasRunCap()) {
     throw new Error(
-      "autonomous mode refuses to start: no spend/API-equivalent cap configured (fail-closed by design)"
+      "autonomous mode refuses to start: no spend/API-equivalent run cap configured — set a finite positive runUSD; a planner-only cap does not bound execution (fail-closed by design)"
     );
+  }
+  try {
+    opts.meter.assertCanSpend("task");
+  } catch (err) {
+    if (err instanceof CostCapExceeded) {
+      throw new Error(`autonomous mode refuses to start: ${err.message}`);
+    }
+    throw err;
   }
 
   // --- ownership preflight ------------------------------------------------

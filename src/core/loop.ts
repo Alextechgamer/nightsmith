@@ -169,6 +169,20 @@ export class Loop {
           halt = "iteration-cap";
           break;
         }
+        // Check remaining spend BEFORE launching a session: recording-time
+        // enforcement alone lets an exhausted ledger buy one more session.
+        if (this.opts.costMeter) {
+          try {
+            this.opts.costMeter.assertCanSpend("task");
+          } catch (err) {
+            if (err instanceof CostCapExceeded) {
+              halt = "cost-cap";
+              log.push(`cost cap: ${err.message} (before ${task.id} attempt ${attempt})`);
+              break;
+            }
+            throw err;
+          }
+        }
         iterations++;
         tasks.set(task.id, { state: "running", attempts: attempt });
 
@@ -180,6 +194,7 @@ export class Loop {
           taskId: task.id,
           attempt,
           providerId: this.provider.id,
+          category: "task",
           usage: result.usage,
           exitStatus: result.exitStatus,
           timestamp: new Date().toISOString(),

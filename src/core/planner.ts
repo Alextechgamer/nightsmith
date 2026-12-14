@@ -60,6 +60,23 @@ export class Planner {
     let iterations = 0;
 
     while (iterations < this.maxIterations) {
+      // Check remaining planner/run spend BEFORE launching a session.
+      if (this.opts.costMeter) {
+        try {
+          this.opts.costMeter.assertCanSpend("planner");
+        } catch (err) {
+          if (err instanceof CostCapExceeded) {
+            return {
+              tasks: [],
+              planMarkdown: "",
+              iterations,
+              halted: true,
+              haltReason: `planner cost cap: ${err.message}`
+            };
+          }
+          throw err;
+        }
+      }
       iterations++;
       const prompt = buildPlannerPrompt(analysis, goal, lastErrors, this.opts.skillPacks);
       const result = await this.backend.generate(prompt);

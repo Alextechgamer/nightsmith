@@ -5,12 +5,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CostMeter,
+  FakePlannerBackend,
+  FakeProvider,
   FakeVerifier,
+  Loop,
+  Planner,
   loadPricing,
   runAutonomous
 } from "../src/index.js";
 import type {
+  LedgerRow,
   OpenPrOptions,
+  RepoAnalysis,
   ProviderAdapter,
   RunCtx,
   TaskRunResult,
@@ -233,5 +239,124 @@ describe("R011: autonomous runs publish only verified changes", () => {
     ).rejects.toThrow(/no verification evidence/);
     expect(pr.opened).toHaveLength(0);
     expect(sh("git branch --list nightsmith/stale", origin).trim()).toBe("");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R038: autonomous runs need a real run cap, checked before every session
+// ---------------------------------------------------------------------------
+
+const spentRow = (over: Partial<LedgerRow> = {}): LedgerRow => ({
+  taskId: "T0",
+  attempt: 1,
+  providerId: "stub",
+  usage: { inputTokens: 1, outputTokens: 1, estimated: false },
+  exitStatus: "success",
+  timestamp: new Date().toISOString(),
+  ...over
+});
+
+const analysis: RepoAnalysis = {
+  stacks: ["python"],
+  manifests: {},
+  tree: [],
+  testCommands: [],
+  hasTestInfra: false,
+  sampledFiles: {}
+};
+
+const plannerMd = [
+  "```yaml",
+  "- id: T1",
+  "  outcome: smoke test exists and runs",
+  "  type: bootstrap-check",
+  "  depends_on: []",
+  "  verify: 'python -m pytest'",
+  "```"
+].join("\n");
+
+describe("R038: budgets bound executor spend before any session starts", () => {
+  const start = (meter: CostMeter, provider: EditingProvider): Promise<unknown> => {
+    const { repo } = repoWithLocalOrigin();
+    return runAutonomous(
+      {
+        repoPath: repo,
+        runId: "budget",
+        provider,
+        verifier: new FakeVerifier(),
+        meter,
+        pricing: loadPricing(),
+        skipOwnershipCheck: true,
+        openPr: prStub().open
+      },
+      [mk({ id: "T1" })]
+    );
+  };
+
+  it("a planner-only budget makes zero provider calls", async () => {
+    const provider = new EditingProvider({ T1: { "b.txt": "b\n" } });
+    await expect(start(new CostMeter({ caps: { plannerUSD: 4 } }), provider)).rejects.toThrow(
+      /refuses to start: no spend.*run cap/
+    );
+    expect(provider.calls).toBe(0);
+  });
+
+  it("invalid caps are rejected outright (they could never trigger)", () => {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, 0, -5]) {
+      expect(() => new CostMeter({ caps: { runUSD: bad } })).toThrow(/invalid cost cap runUSD/);
+      expect(() => new CostMeter({ caps: { runUSD: 10, plannerUSD: bad } })).toThrow(
+        /invalid cost cap plannerUSD/
+      );
+    }
+  });
+
+  it("an already-exhausted ledger makes zero provider calls", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ns-spent-"));
+    const ledgerPath = join(dir, "ledger.jsonl");
+    writeFileSync(ledgerPath, JSON.stringify(spentRow({ costUSD: 5 })) + "\n");
+
+    // Autonomous preflight refuses.
+    const provider = new EditingProvider({ T1: { "b.txt": "b\n" } });
+    await expect(
+      start(new CostMeter({ ledgerPath, caps: { runUSD: 5 } }), provider)
+    ).rejects.toThrow(/refuses to start: run cost cap exceeded/);
+    expect(provider.calls).toBe(0);
+
+    // The loop itself also checks before each session (no extra session bought).
+    const fake = new FakeProvider({ tasks: { T1: { failuresBeforeSuccess: 0, transcript: "x" } } });
+    const report = await new Loop(fake, new FakeVerifier(), {
+      costMeter: new CostMeter({ ledgerPath, caps: { runUSD: 5 } }),
+      pricing: loadPricing()
+    }).run([mk({ id: "T1" })]);
+    expect(report.halt).toBe("cost-cap");
+    expect(report.ledger).toHaveLength(0);
+    expect(fake.transcripts).toHaveLength(0);
+    expect(report.tasks[0]?.state).toBe("pending");
+  });
+
+  it("the planner checks its allowance before a session; it does not cap executors", async () => {
+    // Planner allowance already spent: zero planner sessions.
+    const exhausted = new CostMeter({ caps: { runUSD: 100, plannerUSD: 1 } });
+    exhausted.record(spentRow({ category: "task", costUSD: 0.5 }));
+    expect(() => exhausted.record(spentRow({ category: "planner", costUSD: 1 }))).toThrow();
+    const backend = new FakePlannerBackend([plannerMd]);
+    const result = await new Planner(backend, {
+      costMeter: exhausted,
+      pricing: loadPricing()
+    }).plan(analysis, "goal");
+    expect(result.halted).toBe(true);
+    expect(result.haltReason).toContain("planner cost cap");
+    expect(backend.prompts).toHaveLength(0);
+
+    // ...while executor sessions under the valid run cap still go ahead.
+    const fake = new FakeProvider({ tasks: { T1: { failuresBeforeSuccess: 0, transcript: "ok" } } });
+    const report = await new Loop(fake, new FakeVerifier(), {
+      costMeter: exhausted,
+      pricing: loadPricing(),
+      model: "claude-fable-5"
+    }).run([mk({ id: "T1" })]);
+    expect(report.completed).toBe(true);
+    expect(fake.transcripts).toHaveLength(1);
+    expect(report.ledger[0]?.category).toBe("task");
   });
 });
